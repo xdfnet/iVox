@@ -139,12 +139,12 @@ public enum HotKeySpec {
     /// 各动作的默认键位。**默认只写这一处**，配置文件是它的覆盖。
     public static func defaultChord(for action: HotKeyAction) -> KeyChord {
         switch action {
-        case .openTerminal:       return chord(keyName: "q", modifiers: .option)    // Opt+Q
+        case .openTerminal:       return chord(keyName: "x", modifiers: .option)    // Opt+X
         case .openTerminalClaude: return chord(keyName: "a", modifiers: .option)    // Opt+A
-        case .openTerminalCodex:  return chord(keyName: "x", modifiers: .option)    // Opt+X
-        case .openTerminalPi:     return chord(keyName: "s", modifiers: .option)    // Opt+S
+        case .openTerminalCodex:  return chord(keyName: "q", modifiers: .option)    // Opt+Q
+        case .openTerminalPi:     return chord(keyName: "z", modifiers: .option)    // Opt+Z
         case .copyPath:           return chord(keyName: "c", modifiers: .option)    // Opt+C
-        case .translate:          return chord(keyName: "z", modifiers: .option)    // Opt+Z
+        case .translate:          return chord(keyName: "s", modifiers: .option)    // Opt+S
         case .skipPage:           return chord(keyName: "1", modifiers: .control)   // Ctrl+1 掀页
         case .skipAll:            return chord(keyName: "2", modifiers: .control)   // Ctrl+2 全掀
         }
