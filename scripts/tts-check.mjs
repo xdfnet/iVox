@@ -15,10 +15,12 @@
 // **队列模型（2026-11-02 起）**：队列 = 页的 FIFO。一页 = 一条 assistant 消息。
 // 容器两层：页 → 句（句是合成单位，≤80 字，纯实现细节，用户不感知）。
 // 不再有的概念：摞/stack、turn 参与排队、group、墓碑/tombstone、sealed、收尾信号（end:1）、
-// idleGraceSeconds、**流式协议**（长度帧 / {end} / {cancel}）。
+// idleGraceSeconds。
 // **没有收尾信号**——队列排空即收尾，脚本不再发任何收尾帧。
 //
-// **入口只有一个（2026-11-02 起）**：`ivox speak --source X --voice Y -- "<正文>"`。
+// **两种喂法，同一套页语义**：① 一次性（Claude 形态）`ivox speak --source X --voice Y -- "<正文>"`，
+// 一个请求 = 一页；② 流式（pi 边生成边念）`{type:stream,…}` + 长度帧增量 + `{end}` / `{cancel}`，
+// 一条连接 = 一页，句子分批追加到同一页（L1–L4 盯这条）。
 // 客户端自己拼命令、自己带来源与音色；服务端照单念，**不猜、不管、不拒**
 // （缺 source/voice 时用缺省接着念，只记一行提示）。本脚本是测试客户端，直接发
 // 同样的头；N2 用例专门盯这条：缺 voice 的请求照样要念。
@@ -188,6 +190,22 @@ async function speakNow(source, text) {
   const s = await conn();
   s.write(`{source:${source},voice:${VOICE},now:1}${text}`);
   s.end();
+}
+
+// 流式喂页（pi 形态）：**一条连接 = 一页**。首帧 `{type:stream,…}`，之后每个增量一个长度帧
+// `L<字节数>\n<正文>`，收尾 `{end}`（撤掉这一页则 `{cancel}`）。
+// 节奏交给调用方——用例要验的就是「`{end}` 之前句子已经入队」。
+async function openStream(source) {
+  const s = await conn();
+  s.write(`{type:stream,source:${source},voice:${VOICE}}\n`);
+  return {
+    send(text) {
+      s.write(`L${Buffer.byteLength(text, "utf8")}\n`);
+      s.write(text);
+    },
+    end() { s.end("{end}\n"); },
+    cancel() { s.end("{cancel}\n"); },
+  };
 }
 
 // 掐 + 掀某一档：mode=page（掀页，同 Ctrl+1）| all（全掀，同 Ctrl+2）。
@@ -1047,6 +1065,99 @@ const cases = [
 
       const after = ctx.log.grep(/TTS 合成开始/, voided ? voided.ts : ctx.t0);
       ctx.check(after.length >= 1, `重拉之后没有任何新的合成（队列没恢复，共 ${after.length} 次）`);
+    },
+  },
+
+  // ───────── L1：边生成边念——`{end}` 之前句子就已经入队 ─────────
+  // 流式喂页的全部意义：一句生成完就入队合成，不等整条消息结束。
+  // 判据是**收尾帧还没发**，日志里就已经有这一页的入队与续收。
+  {
+    name: "L1-stream-enqueues-before-end",
+    async run(ctx) {
+      const st = await openStream(ctx.source);
+      st.send("第一句话已经生成完了，它够长，能过安全边界被抽出来入队。");
+      const enq = await ctx.log.waitFor(/资料室收下：第\d+页 /, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!enq, "第一批句子没在 {end} 之前入队（边生成边念不成立）");
+      st.send("第二句话也生成完了，同样够长，同样应该在收尾之前就追加进来。");
+      const more = await ctx.log.waitFor(/资料室续收：第\d+页/, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!more, "第二批句子没追加到同一页");
+      const pages = ctx.pages();
+      ctx.check(pages.length === 1, `一条连接应当只成一页，实际 ${pages.length} 页`);
+      st.end();
+      const settled = await ctx.settled(45000);
+      ctx.check(!!settled, "未收尾");
+      ctx.noBad();
+    },
+  },
+
+  // ───────── L2：`{end}` 冲尾——没有句末标点的残句也要念完 ─────────
+  {
+    name: "L2-stream-end-flushes-tail",
+    async run(ctx) {
+      const st = await openStream(ctx.source);
+      st.send("前面这句话有句号，而且足够长，长到能过安全边界，会被抽出来先入队。");
+      const enq = await ctx.log.waitFor(/资料室收下：第\d+页 /, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!enq, "第一句没入队");
+      st.send("这一句没有句末标点");
+      await sleep(600);
+      const before = ctx.log.grep(/资料室续收/, ctx.t0).length;
+      ctx.check(before === 0, "半句不该在 {end} 之前入队（切句只能在安全边界）");
+      st.end();
+      const tail = await ctx.log.waitFor(/资料室续收：第\d+页/, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!tail, "{end} 之后残句没冲出来");
+      const settled = await ctx.settled(45000);
+      ctx.check(!!settled, "未收尾");
+      ctx.noBad();
+    },
+  },
+
+  // ───────── L3：`{cancel}` 撤页——只撤这一页，之后新来的页照常播 ─────────
+  // 中断正在生成的那条消息：这一页还没出声的内容全丢，别页一条不动；
+  // 撤页不立墓碑——之后新来的页照常入队照常播。
+  {
+    name: "L3-cancel-withdraws-page",
+    async run(ctx) {
+      await ctx.speakPage(ctx.source, "前面这一页先到，撤页不该动它。");
+      const st = await openStream(ctx.source);
+      st.send("流式这一页的第一句，够长，能过安全边界被抽出来入队。");
+      st.send("流式这一页的第二句，同样够长，入队之后会被撤掉。");
+      const more = await ctx.log.waitFor(/资料室续收：第\d+页/, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!more, "流式页的两批都没入队");
+      const pages = ctx.pages();
+      ctx.check(pages.length === 2, `应当只有两页（一次性一页 + 流式一页），实际 ${pages.length} 页`);
+      st.cancel();
+      const withdrawn = await ctx.log.waitFor(/撤页（来源=.*）：已撤 第\d+页/, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!withdrawn, "缺撤页日志");
+      const since = withdrawn ? withdrawn.ts : ctx.t0;
+      await ctx.speakPage(ctx.source, "撤页之后新来的一页，必须照常播出来。");
+      const after = await ctx.log.waitFor(/资料室收下：第\d+页 /, { sinceTs: since, timeout: 8000 });
+      ctx.check(!!after, "撤页之后新来的页没入队");
+      const settled = await ctx.settled(45000);
+      ctx.check(!!settled, "未收尾");
+      ctx.noBad();
+    },
+  },
+
+  // ───────── L4：空闲超过 10 秒读超时，连接不能被当成断流 ─────────
+  // 服务端每条连接有 10 秒 SO_RCVTIMEO；句间空档（模型在生成下一句）超过它是常事，
+  // 读超时只代表「这一趟没等到」，只有 EOF 才算断。
+  {
+    name: "L4-idle-connection-survives",
+    async run(ctx) {
+      const st = await openStream(ctx.source);
+      st.send("第一句话够长，能过安全边界被抽出来入队，后面要停十几秒。");
+      const enq = await ctx.log.waitFor(/资料室收下：第\d+页 /, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!enq, "第一句没入队");
+      await sleep(12000);
+      // 第二片要**够长**（≥24 字且有句末标点）：不足最小吐出颗粒的句子会留在缓冲里等 `{end}`，
+      // 那就验不出「连接还活着」了（2026-12-27 首跑就是这么假红的）。
+      st.send("停完之后送来的第二句话，也足够长，必须还能追加到同一页。");
+      const more = await ctx.log.waitFor(/资料室续收：第\d+页/, { sinceTs: ctx.t0, timeout: 8000 });
+      ctx.check(!!more, "空闲 12 秒后连接被断了（读超时被当成断流）");
+      st.end();
+      const settled = await ctx.settled(45000);
+      ctx.check(!!settled, "未收尾");
+      ctx.noBad();
     },
   },
 ];

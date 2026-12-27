@@ -8,6 +8,8 @@ enum InterruptTier: Sendable, CustomStringConvertible {
     case skipPage
     /// 全掀（Ctrl+2）：清空全部排队内容。
     case skipAll
+    /// 撤页（流式连接 `{cancel}`）：掐在播 + 丢掉指定的那一页（用户中断了正在生成的那条消息）。
+    case withdrawPage
     /// 关播报（`ivox playback off`）：掐在播 + 清空排队，之后进来的内容一律丢弃。
     case disablePlayback
     /// 退出清场：守护进程退出时的系统级清场。
@@ -17,6 +19,7 @@ enum InterruptTier: Sendable, CustomStringConvertible {
         switch self {
         case .skipPage: return "掀页"
         case .skipAll: return "全掀"
+        case .withdrawPage: return "撤页"
         case .disablePlayback: return "关播报"
         case .shutdown: return "退出清场"
         }

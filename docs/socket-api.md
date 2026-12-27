@@ -3,11 +3,11 @@
 其他程序通过 Unix Socket 调用 iVox 的 TTS 播报和 ASR 识别。
 协议极简：文本头 + 可选二进制体，一行 `\n` 分隔。
 
-> **播报的唯一入口是 `ivox speak`**（2026-11-02）：`ivox speak --source X [--voice Y] -- "<正文>"`
-> 是客户端拼好的命令，它把这段请求发到这个 socket 上。**来源与音色是客户端的事**——
-> 客户端自己读 `config.toml` 的 `[playback.sourceVoices]` 查音色、自己把 source 与 voice 带上；
-> **服务端照单念，不猜、不管、不拒**（缺 voice 就走默认音色，缺 source 就按 `default` 记）。
-> 曾经还有一路「流式连接」（长度帧 / `{end}` / `{cancel}`），随 pi 改走 `ivox speak` 一并删除。
+> **播报有两种喂法，同一套页语义**：
+> ① **一次性**（默认）：`ivox speak --source X [--voice Y] -- "<正文>"`，一个请求 = 一页（见 §1）。
+> ② **流式**（边生成边念，pi 用）：`{type:stream,…}` + 长度帧增量 + `{end}` / `{cancel}`，一条连接 = 一页（见 §1b）。
+> **来源与音色是客户端的事**——客户端自己读 `config.toml` 的 `[playback.sourceVoices]` 查音色、
+> 自己把 source 与 voice 带上；**服务端照单念，不猜、不管、不拒**（缺 voice 就走默认音色，缺 source 就按 `default` 记）。
 
 ## Socket 路径
 
@@ -72,6 +72,62 @@ func speak(_ text: String, source: String, voice: String?) {
     // ... connect + write + close
 }
 ```
+
+### 1b. 流式喂页 — 边生成边念（一条连接 = 一页）
+
+接入方自己开一条连接，边生成边把**原文增量**交过来。**一条连接 = 一页**（一条 assistant 消息）：
+句子分批到、追加到同一页；页号由服务端自编，客户端不记。
+
+**首帧**（一行）：
+
+```
+{type:stream,source:pi,voice:wanwan}
+```
+
+**正文帧用自描述长度帧**：
+
+```
+L<UTF-8 字节数 N>\n   ← 帧头：大写 L + 纯 ASCII 十进制字节数 + 换行
+<恰好 N 字节的原文增量>  ← 帧体：可含任意字节（\n、{end}、代码、emoji），不靠 \n 定界
+```
+
+**控制帧**（裸行，以 `\n` 结尾）：
+
+```
+{end}      这一页说完了：服务端把残句冲尾，这一页按普通页对待
+{cancel}   这一页作废（用户中断了正在生成的消息）：掐在播 + 撤掉这一页还没出声的内容
+```
+
+**没发 `{end}` 就断开**（对端崩了、读出错）当作 `{end}`。
+
+**关键约定**
+
+- 客户端**只转发原文增量，不要自己切句/清洗**。切句与降噪真源只在服务端：`StreamBuffer` 攒原文，
+  到安全边界（句末标点 / 换行、代码围栏配平、至少 24 字）才抽出前缀，走既有的 `cleanText → splitSentences`。
+- 一条连接只成**一页**：第一批句子入队时建页，后续批追加到同一页；页在队列里的位置第一次入队时就定了。
+- 被 Ctrl+1 / Ctrl+2 掀掉时仍在写入的页，剩余句子作废（不另起一页）；新消息照常播。
+- 服务端**保证同一连接内按帧序执行**（各正文帧 → `{end}` / `{cancel}`，内部用 `StreamOpChain` 串成一链）：
+  `{cancel}` 必须落在那些句子入队之后，否则撤了个空。
+- **读超时不是断流**：每条连接有 10 秒 `SO_RCVTIMEO`，句间空档超过它 `read` 只是空手回来（EAGAIN），
+  服务端接着等；判「断了」只有 EOF（口径见 `iVoxKit/SocketStream.swift`）。整页总时限 10 分钟，兜底对端挂着不动。
+- 收尾用 `sock.end("{end}\n")`（等内核发完再 FIN），不要 `destroy()` 强杀。
+
+**示例（Node，pi 扩展即此实现）**
+
+```js
+import { createConnection } from "node:net";
+const sock = createConnection(`${process.env.HOME}/.config/ivox/ivox.sock`);
+sock.write(`{type:stream,source:pi,voice:wanwan}\n`);
+const send = (delta) => {
+  sock.write(`L${Buffer.byteLength(delta, "utf8")}\n`);   // 长度帧头
+  sock.write(delta);                                      // 原文增量（任意字节，无需转义）
+};
+send("第一句话已经生成完了。");
+send("第二句话也生成完了。");
+sock.end("{end}\n");                                      // 这一页说完了
+```
+
+**无响应**（fire-and-forget）
 
 ### 2. ASR — 语音识别
 

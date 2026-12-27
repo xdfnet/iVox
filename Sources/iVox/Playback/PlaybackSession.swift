@@ -28,8 +28,8 @@ struct PlaybackSentence: Sendable {
 struct PlaybackPage: Sendable {
     /// **资料室自编的页号**，永远有值，自增不复用。日志里直接打「第 N 页」。
     let localID: Int
-    /// 整页原文（这一页说了什么）。
-    let text: String
+    /// 整页原文（这一页说了什么）。流式喂进来的页会随句子分批变长。
+    var text: String
     /// 这一页的句子（合成单位），按念的顺序。
     var sentences: [PlaybackSentence]
     /// 属主来源（claude / pi / dict…）。
@@ -57,6 +57,9 @@ actor PlaybackSession {
 
     /// 队列本体：**页的 FIFO**。索引 0 = 队首 = 下一个要播的。
     private var pages: [PlaybackPage] = []
+    /// **正在流式写入的页**（一条流连接 = 一页，句子分批到）：还在等后续句子。
+    /// 开着的时候这一页不回收（回收了后面的句子就无处可追加），队列也不算排空。
+    private var openPages: Set<Int> = []
     /// 句号发号器（助理自编，全局单调）。
     private var nextSeq: UInt = 1
     /// 页号发号器（助理自编，与句号分开——「第 7 页」一个维度，「句 42」另一个维度）。
@@ -233,17 +236,43 @@ actor PlaybackSession {
     ///
     /// `sentences` 是这一页拆好的句子（合成单位）；拆分在**接入侧**做（那里才知道
     /// 原文该怎么切），这里只负责排队与发号。
+    /// - Parameter isOpen: 这一页是流式喂进来的（后续还有句子要追加）。
     @discardableResult
     func appendPage(text: String, sentences: [String],
-                    voiceID: String, source: String) -> Int? {
+                    voiceID: String, source: String, isOpen: Bool = false) -> Int? {
         guard !sentences.isEmpty else { return nil }
         let stamped = stamp(sentences, voiceID: voiceID, source: source)
         let page = PlaybackPage(localID: nextPageLocalID(), text: text,
                                 sentences: stamped, source: source)
         pages.append(page)
+        if isOpen { openPages.insert(page.localID) }
         persist(page: page)
         return page.localID
     }
+
+    /// **给正在流式写入的页追加句子**（pi 边生成边念）：页还是那条消息，只是句子分批到。
+    ///
+    /// - Returns: false = 这一页已经不在了（被掀 / 全掀 / 撤过 / 从没开过）——
+    ///   调用方据此把这条消息剩下的内容作废，不再另起一页。
+    @discardableResult
+    func appendSentences(to pageNo: Int, text: String, sentences: [String],
+                         voiceID: String, source: String) -> Bool {
+        guard openPages.contains(pageNo),
+              let i = pages.firstIndex(where: { $0.localID == pageNo }) else { return false }
+        guard !sentences.isEmpty else { return true }
+        pages[i].sentences.append(contentsOf: stamp(sentences, voiceID: voiceID, source: source))
+        pages[i].text += text
+        persist(page: pages[i])
+        return true
+    }
+
+    /// 页写完了（`{end}`）：之后不再有句子追加，这一页按普通页对待。
+    func closePage(_ pageNo: Int) {
+        openPages.remove(pageNo)
+    }
+
+    /// 有没有页还在等后续句子（队列此时不算排空，不收尾）。
+    var hasOpenPage: Bool { !openPages.isEmpty }
 
     /// 给一批句盖章句号。**句的身份只有这个 `seq`**——外部编号一律不进句。
     private func stamp(_ sentences: [String], voiceID: String, source: String) -> [PlaybackSentence] {
@@ -286,8 +315,40 @@ actor PlaybackSession {
             ? pages[head.index + 1].sentences.first?.seq
             : nil
         pages.remove(at: head.index)
+        openPages.remove(page.localID)
         store?.deletePage(page.localID)
         return (page.localID, dropped, nextSeq)
+    }
+
+    /// **撤掉指定的一页**（流式连接 `{cancel}`：用户中断了正在生成的那条消息）。
+    ///
+    /// 同样**领取即摘走**（理由见 `takeHeadPage`）：摘走之后这条流再送来的句子
+    /// 追加不到这一页，调用方据此作废这条消息剩下的内容。
+    ///
+    /// - Returns: `nil` = 这一页已经不在容器里（早被掀 / 全掀 / 念完回收了），无事可做。
+    ///   `needsCut`：这一页有声音在管道或设备缓冲里（发声点在这一页，或有句子已交给合成
+    ///   还没出声）——不掐就会照响，调用方必须先掐再退合成进度。
+    ///   `wasAudible`：用户此刻正听着这一页（字幕要撤）。
+    ///   `resumeSeq`：留下的页里发声点之后的第一句——撤完从它重新合成
+    ///   （合成进度可能已越过它，不退回去那些页就再也听不到）。
+    @discardableResult
+    func takePage(_ pageNo: Int) -> (dropped: Int, needsCut: Bool, wasAudible: Bool, resumeSeq: UInt?)? {
+        guard let i = pages.firstIndex(where: { $0.localID == pageNo }) else { return nil }
+        let page = pages[i]
+        let dropped = page.sentences.filter { $0.seq > audibleSeq }.count
+        let wasAudible = page.sentences.contains { $0.seq == audibleSeq }
+        let needsCut = wasAudible || page.sentences.contains { $0.seq > audibleSeq && $0.seq <= cursorSeq }
+        pages.remove(at: i)
+        openPages.remove(pageNo)
+        store?.deletePage(pageNo)
+        var resumeSeq: UInt?
+        for kept in pages {
+            if let first = kept.sentences.first(where: { $0.seq > audibleSeq }) {
+                resumeSeq = first.seq
+                break
+            }
+        }
+        return (dropped, needsCut, wasAudible, resumeSeq)
     }
 
     /// **把合成进度退回到 `seq` 之前**：让 `seq` 成为下一句该合成的。
@@ -340,6 +401,7 @@ actor PlaybackSession {
     func discardAll() -> Int {
         let dropped = pendingCount
         pages.removeAll()
+        openPages.removeAll()   // 全掀时仍在写入的页：剩下的句子追加不到，作废
         store?.deleteAll()
         return dropped
     }
@@ -358,6 +420,8 @@ actor PlaybackSession {
     func retireSpentPages(afterSilence: Bool = false) -> Int {
         var n = 0
         while let first = pages.first {
+            // 还在流式写入的页不回收：它后面还有句子要追加，回收了就无处可去
+            guard !openPages.contains(first.localID) else { break }
             let maxSeq = first.sentences.map(\.seq).max() ?? 0
             // 严格小于：正在响的那一句（maxSeq == 发声点）还没响完，不能清。
             guard afterSilence || maxSeq < audibleSeq else { break }

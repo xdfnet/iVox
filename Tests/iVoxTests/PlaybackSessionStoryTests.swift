@@ -264,7 +264,154 @@ final class PlaybackSessionStoryTests: XCTestCase {
         XCTAssertEqual(spoken, ["迟到的甲"], "迟到的内容照常入队照常播 —— 不立墓碑")
     }
 
-    // MARK: - 撤回来路：只撤指定的页
+    // MARK: - 流式喂页：一条连接 = 一页（句子分批到 / 撤指定的页）
+
+    /// **流式页的句子分批到，页还是那一页**：先到两句、后到一句，念出来的顺序就是到达顺序。
+    func testStreamedPageTakesSentencesInBatches() async {
+        let s = PlaybackSession()
+        guard let n = await s.appendPage(text: "甲一 甲二", sentences: ["甲一", "甲二"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("第一批判页")
+        }
+        let ok = await s.appendSentences(to: n, text: " 乙", sentences: ["乙"], voiceID: "v", source: "pi")
+        XCTAssertTrue(ok)
+
+        let order = await spokenOrder(s)
+        XCTAssertEqual(order, ["甲一", "甲二", "乙"], "分批到的句子按到达顺序念，页还是那一页")
+    }
+
+    /// **开着页不回收**：句子念完了页还在等后续句子；关闭之后按普通页回收。
+    func testOpenPageIsNotRetiredUntilClosed() async {
+        let s = PlaybackSession()
+        guard let n = await s.appendPage(text: "A1", sentences: ["A1"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        _ = await page(s, ["B1"])
+        await advanceAll(s)
+        await s.noteConsumed(2)      // 两页都念完了
+
+        let retired = await s.retireSpentPages()
+        XCTAssertEqual(retired, 0, "开着的页还在等后续句子，不许回收")
+        let open = await s.hasOpenPage
+        XCTAssertTrue(open)
+
+        await s.closePage(n)
+        let after = await s.retireSpentPages(afterSilence: true)
+        XCTAssertEqual(after, 2, "关闭之后按普通页回收")
+    }
+
+    /// **被掀时仍在写入的页，剩余句子作废**——追加不到，不再另起一页。
+    func testAppendingToAPageThatWasSkippedIsRefused() async {
+        let s = PlaybackSession()
+        guard let n = await s.appendPage(text: "A1", sentences: ["A1"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        _ = await s.takeHeadPage()   // Ctrl+1 掀掉这一页
+
+        let ok = await s.appendSentences(to: n, text: "A2", sentences: ["A2"], voiceID: "v", source: "pi")
+        XCTAssertFalse(ok, "被掀掉的页不再接收后续句子")
+        let pending = await s.hasPending
+        XCTAssertFalse(pending, "也不该另起一页")
+    }
+
+    /// **全掀同理**：仍在写入的页，剩余句子作废。
+    func testAppendingToAPageAfterSkipAllIsRefused() async {
+        let s = PlaybackSession()
+        guard let n = await s.appendPage(text: "A1", sentences: ["A1"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        _ = await s.discardAll()
+
+        let ok = await s.appendSentences(to: n, text: "A2", sentences: ["A2"], voiceID: "v", source: "pi")
+        XCTAssertFalse(ok)
+        let open = await s.hasOpenPage
+        XCTAssertFalse(open, "全掀之后没有页还开着")
+    }
+
+    /// **撤页（`{cancel}`）只撤指定的那一页**，别页一个字不动。
+    func testTakePageRemovesOnlyThatPage() async {
+        let s = PlaybackSession()
+        _ = await page(s, ["A1"])
+        guard let n = await s.appendPage(text: "B1 B2", sentences: ["B1", "B2"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        _ = await page(s, ["C1"])
+
+        let taken = await s.takePage(n)
+        XCTAssertEqual(taken?.dropped, 2)
+        XCTAssertEqual(taken?.needsCut, false, "这一页还没交给合成：不用掐")
+        XCTAssertEqual(taken?.resumeSeq, 1, "续播起点 = 发声点之后留下的第一句")
+
+        let rest = await spokenOrder(s)
+        XCTAssertEqual(rest, ["A1", "C1"], "别页一个字都不许少")
+    }
+
+    /// **撤页要报出续播起点**：合成跑在播放前面时，撤完从留下的第一句重新合成。
+    ///
+    /// 与掀页同一个坑（2026-11-03 实测）：被撤那页之后的页已经合成好但还没出声，
+    /// 掐管道的瞬间音频全作废，而游标已越过它们 → 不退回去就再也听不到。
+    func testTakePageReportsResumePointWhenSynthesisRanAhead() async {
+        let s = PlaybackSession()
+        _ = await page(s, ["A1"])
+        guard let n = await s.appendPage(text: "B1", sentences: ["B1"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        _ = await page(s, ["C1"])
+        await advanceAll(s)          // 合成一路跑到队尾
+        await s.noteConsumed(1)      // 设备还在播第 1 页
+
+        let taken = await s.takePage(n)
+        XCTAssertEqual(taken?.needsCut, true, "这一页已合成未出声：不掐就会照响")
+        XCTAssertEqual(taken?.wasAudible, false)
+        XCTAssertEqual(taken?.resumeSeq, 3, "续播起点 = 发声点之后留下的第一句")
+
+        await s.resumeSynthesis(from: taken?.resumeSeq ?? 0)
+        let spoken = await spokenOrder(s)
+        XCTAssertEqual(spoken, ["C1"], "被撤那页之后的页必须照样出声")
+    }
+
+    /// **撤的是正在听的那一页**：要掐，字幕要撤；已经念过的那句不算丢。
+    func testTakePageFlagsThePageBeingHeard() async {
+        let s = PlaybackSession()
+        guard let n = await s.appendPage(text: "A1 A2", sentences: ["A1", "A2"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        await advance(s, 1)
+        await s.noteConsumed(1)      // 第 1 句正在响
+
+        let taken = await s.takePage(n)
+        XCTAssertEqual(taken?.wasAudible, true)
+        XCTAssertEqual(taken?.needsCut, true)
+        XCTAssertEqual(taken?.dropped, 1, "已经念过的那句不算丢")
+        XCTAssertNil(taken?.resumeSeq, "后面没有留下的句子")
+        let again = await s.takePage(n)
+        XCTAssertNil(again, "撤过的页再撤一次无事可做")
+    }
+
+    /// **流式页追加的句子也要落盘**：daemon 中途挂了，已到的句子还在。
+    func testAppendedSentencesSurviveRestart() async {
+        let path = NSTemporaryDirectory() + "ivox-story-\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let s = PlaybackSession(store: try? PlaybackStore(path: path))
+        await s.restoreIfNeeded()
+        guard let n = await s.appendPage(text: "甲一", sentences: ["甲一"],
+                                          voiceID: "v", source: "pi", isOpen: true) else {
+            return XCTFail("判页")
+        }
+        _ = await s.appendSentences(to: n, text: " 甲二", sentences: ["甲二"], voiceID: "v", source: "pi")
+
+        let reborn = PlaybackSession(store: try? PlaybackStore(path: path))
+        await reborn.restoreIfNeeded()
+        let spoken = await spokenOrder(reborn)
+        XCTAssertEqual(spoken, ["甲一", "甲二"], "分批到的句子按到达顺序落盘")
+    }
 
     // MARK: - 不立墓碑：放弃之后迟到的内容照常入队照常播
 

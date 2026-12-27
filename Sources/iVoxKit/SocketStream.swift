@@ -25,6 +25,11 @@ public enum SocketTimeout {
     /// 兜底「对端活着但不再吐数据」——那种情况没有 EOF，只能靠时间收手，
     /// 否则队列会被永久卡在这一块上。
     public static let synthesisDeadline: TimeInterval = 120
+
+    /// 流式喂页的**总**时限（秒）：一条连接 = 一页，页写多久连接就开多久。
+    /// 同样兜底「对端活着但不再吐数据」——pi 挂着不动时页会一直开着，
+    /// 字幕与汽水音量也就一直不收。
+    public static let pageStreamDeadline: TimeInterval = 600
 }
 
 /// 从 socket 读流。
@@ -45,13 +50,24 @@ public enum SocketReader {
     public static func readToEnd(fd: Int32,
                                  deadlineSeconds: Double,
                                  onData: (Data) -> Void) throws {
+        try readWhile(fd: fd, deadlineSeconds: deadlineSeconds) { chunk in
+            onData(chunk)
+            return true
+        }
+    }
+
+    /// 同 `readToEnd`，只是 `onData` 返回 false 就收手——调用方已经读到了收尾帧
+    /// （如流式连接的 `{end}`），不必再等对端关闭。时间口径与 `readToEnd` 完全相同。
+    public static func readWhile(fd: Int32,
+                                 deadlineSeconds: Double,
+                                 onData: (Data) -> Bool) throws {
         let deadline = Date().addingTimeInterval(deadlineSeconds)
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
             if Date() >= deadline { throw ReadError.deadlineExceeded }
             let n = Darwin.read(fd, &buf, buf.count)
             if n > 0 {
-                onData(Data(buf[0..<n]))
+                guard onData(Data(buf[0..<n])) else { return }
                 continue
             }
             if n == 0 { return }              // 对端关闭：真的读完了

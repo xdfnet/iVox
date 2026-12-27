@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { spawn } from "node:child_process";
+import { createConnection, type Socket } from "node:net";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -7,18 +7,19 @@ import { join } from "node:path";
 /**
  * iVox TTS extension for pi coding agent。
  *
- * 只干一件事：**每页搬一次**。一条 assistant message = 一页，
- * 页结束（message_end）时把整页原文交给 `ivox speak`。
+ * 只干一件事：**边生成边念**。一条 assistant message = 一页 = 一条连接：
+ * message_start 开连接，message_update 把原文增量（text_delta）原样转发，
+ * message_end 发 `{end}` 收尾（这条消息被打断则发 `{cancel}` 撤掉这一页）。
  *
- * **播报的唯一入口是 `ivox speak`**（2026-11-02）：本扩展自己拼好命令
- * （来源 pi、音色从配置查、正文整页），自己调它。守护进程照单念，不猜、不管。
- * 不逐字转发、不攒缓冲、不自己切句（切句/清洗/排队/播放都在守护进程那边）。
+ * 不切句、不攒缓冲、不兜底重念：切句与清洗在服务端
+ * （StreamBuffer → cleanText → splitSentences），客户端切会破坏清洗的跨行规则。
+ * 守护进程没开就闭嘴。
  *
- * 代价：以前 pi 走流式连接，用户按 Esc 能 `{cancel}` 撤掉这一轮送来的页；
- * 现在没有流，也就撤不回来——已送出的页照念完（要立刻闭嘴用 `ivox skip --all`）。
+ * 代价：中断只撤**正在生成的那一页**，本轮已经念完的页照念
+ * （要立刻闭嘴用 `ivox skip --all`）。
  */
 
-const IVOX = join(homedir(), ".local", "bin", "ivox");
+const SOCKET_PATH = join(homedir(), ".config", "ivox", "ivox.sock");
 const CONFIG_PATH = join(homedir(), ".config", "ivox", "config.toml");
 
 /** 从 config.toml 的 [playback.sourceVoices] 里取某个来源的音色 id。 */
@@ -45,31 +46,52 @@ export function voiceFor(source: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
+  /** 当前这一页的连接（一条连接 = 一页；上一条没关干净就先拆掉）。 */
+  let sock: Socket | null = null;
+
   const hasUI = (ctx: unknown) =>
     (ctx as { hasUI?: boolean } | undefined)?.hasUI !== false;
 
-  /** 把一页交给 `ivox speak`：本端自己拼命令、自己带来源与音色。 */
-  function speakPage(page: string) {
+  function openPage() {
+    sock?.destroy();
+    const s = createConnection(SOCKET_PATH);
+    s.on("error", () => {
+      if (sock === s) sock = null; // 守护进程没开：闭嘴，不出声
+    });
+    // 查不到音色就不带 voice（服务端走默认音色）
     const voice = voiceFor("pi");
-    // 查不到音色就不带 --voice（服务端走默认音色）；正文作为独立参数传（不经 shell），不用转义
-    const args = ["speak", "--source", "pi"];
-    if (voice) args.push("--voice", voice);
-    args.push("--", page);
-    const child = spawn(IVOX, args, { stdio: "ignore", detached: true });
-    child.on("error", (e) => console.error(`[ivox] 派发播报失败: ${String(e)}`));
-    child.unref(); // 不等它结束：扩展不该被播报拖住
+    s.write(`{type:stream,source:pi${voice ? `,voice:${voice}` : ""}}\n`);
+    sock = s;
   }
 
-  // 一页 = 一条 assistant message。message_end 带的是已定稿的完整 message。
+  // 长度帧 L<字节数>\n<正文>：正文可含换行、{end} 等任意字符，服务端按字节精确切。
+  function send(text: string) {
+    if (!sock) return;
+    sock.write(`L${Buffer.byteLength(text, "utf8")}\n`);
+    sock.write(text);
+  }
+
+  pi.on("message_start", (event: unknown, ctx: unknown) => {
+    if (!hasUI(ctx)) return;
+    const msg = (event as { message?: { role?: string } }).message;
+    if (msg?.role !== "assistant") return;
+    openPage();
+  });
+
+  pi.on("message_update", (event: unknown, ctx: unknown) => {
+    if (!hasUI(ctx) || !sock) return;
+    const ame = (event as { assistantMessageEvent?: { type?: string; delta?: string } })
+      .assistantMessageEvent;
+    if (ame?.type !== "text_delta" || typeof ame.delta !== "string") return;
+    send(ame.delta);
+  });
+
   pi.on("message_end", (event: unknown, ctx: unknown) => {
     if (!hasUI(ctx)) return;
-    const msg = (event as { message?: { role?: string; content?: Array<{ type: string; text?: string }> } }).message;
+    const msg = (event as { message?: { role?: string; stopReason?: string } }).message;
     if (msg?.role !== "assistant") return;
-    let text = "";
-    for (const block of msg.content ?? []) {
-      if (block.type === "text" && typeof block.text === "string") text += block.text;
-    }
-    if (!text.trim()) return;
-    speakPage(text);
+    const s = sock;
+    sock = null;
+    s?.end(msg.stopReason === "aborted" ? "{cancel}\n" : "{end}\n");
   });
 }

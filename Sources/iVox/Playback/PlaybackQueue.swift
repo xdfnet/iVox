@@ -61,6 +61,9 @@ actor PlaybackQueue {
     ///
     /// 不用 actor 并发考虑——打断本身串行，写入与 processNext 读它都在本 actor 上。
     private var interruptOriginBySeq: [UInt: InterruptOrigin] = [:]
+    /// 管道此刻**正在合成**的那一句属于哪一页（claim 之后、commit 之前）。
+    /// 撤页靠它判断「这一页有没有声音正在合成里」——正在合成的句子游标还没前移，光看游标看不见。
+    private var inFlightPage: Int?
 
     /// 正在念译文（插队节点在出声）：同时只允许一个。
     private var isSpeakingInterruption = false
@@ -202,16 +205,18 @@ actor PlaybackQueue {
     /// 一个接入方的一轮回复有多页，就有多页挨着进队列；另一个接入方此刻送来的页
     /// 排在它们后面——谁都不插队。
     ///
+    /// - Parameter isOpen: 这一页是流式喂进来的（后续还有句子要追加，见 `appendToPage`）。
     /// - Returns: 这一页的自编页号（`nil` = 内容为空）。
     @discardableResult
-    func enqueuePage(text: String, jobs: [PlaybackJob]) async -> Int? {
+    func enqueuePage(text: String, jobs: [PlaybackJob], isOpen: Bool = false) async -> Int? {
         guard !jobs.isEmpty else { return nil }
         guard accept(jobs) else { return nil }
         let source = jobs[0].source
         let pageNo = await session.appendPage(text: text,
                                               sentences: jobs.map(\.text),
                                               voiceID: jobs[0].voiceID,
-                                              source: source)
+                                              source: source,
+                                              isOpen: isOpen)
         guard let pageNo else { return nil }
         // **播报员报备**：把资料室刚给的页号原样播出来。
         // 有了它，「哪一块属于哪一页」从收下那一刻就在日志里，掀的时候不必再推断——
@@ -219,6 +224,31 @@ actor PlaybackQueue {
         Log.info("资料室收下：第\(pageNo)页 来源=\(source) 字数=\(text.count) 句=\(jobs.count)")
         await pumpOrSettle()
         return pageNo
+    }
+
+    /// **给正在流式写入的页追加句子**（pi 边生成边念）：页还是那条消息，只是句子分批到。
+    /// 队列顺序不变——这一页的位置在它第一次入队时就定了，后续句子不插队。
+    ///
+    /// - Returns: false = 这一页已经不在了（被掀 / 全掀 / 撤过）或播报关着，
+    ///   调用方据此把这条消息剩下的内容作废。
+    @discardableResult
+    func appendToPage(_ pageNo: Int, text: String, jobs: [PlaybackJob]) async -> Bool {
+        guard !jobs.isEmpty else { return true }
+        guard accept(jobs) else { return false }
+        let ok = await session.appendSentences(to: pageNo, text: text,
+                                               sentences: jobs.map(\.text),
+                                               voiceID: jobs[0].voiceID,
+                                               source: jobs[0].source)
+        guard ok else { return false }
+        Log.info("资料室续收：第\(pageNo)页 来源=\(jobs[0].source) 字数=\(text.count) 句=\(jobs.count)")
+        await pumpOrSettle()
+        return true
+    }
+
+    /// 页写完了（`{end}`）：之后不再有句子追加，这一页按普通页对待——该收尾就收尾。
+    func closePage(_ pageNo: Int) async {
+        await session.closePage(pageNo)
+        await pumpOrSettle()
     }
 
     // MARK: - 打断（掐 + 掀）：两个原子动作，热键层不再接触掐
@@ -276,6 +306,28 @@ actor PlaybackQueue {
         // 起点与丢了多少都要落日志：掀页与"没翻动"在外部看起来一样（都是没声音），
         // 只有这两行能区分「当时没东西可掀」和「确实翻过去了、翻的是哪一页」。
         Log.info("这页不要了，听下一页（来源=\(origin)）：已掀 第\(taken?.pageNo.description ?? "-")页 句=\(taken?.dropped ?? 0) 重新排队=\(requeued)句")
+        await pumpOrSettle()   // 还有内容则接着播；没有则收尾
+    }
+
+    /// **撤页**（流式连接 `{cancel}`：用户中断了正在生成的那条消息）：
+    /// 掐掉在播 + 丢掉**这一页**还没出声的内容，别的页一条不动。
+    ///
+    /// 与掀页同一个形状（掐 + 掀），只是靶心由「正在听的那一页」换成「指定的页」。
+    /// 起点同样**在掐之前就摘走**（`takePage` 即摘走，理由见 `takeHeadPage`）。
+    func cancelPage(_ pageNo: Int, trigger: InterruptTrigger) async {
+        let origin = InterruptOrigin(.withdrawPage, trigger)
+        guard let taken = await session.takePage(pageNo) else { return }   // 这一页早就不在了
+        Log.info("撤页（来源=\(origin)）：已撤 第\(pageNo)页 未出声句=\(taken.dropped)")
+        // 正在合成的那一句若是这一页的，同样得掐（它游标还没前移，`needsCut` 看不见）
+        if taken.needsCut || inFlightPage == pageNo {
+            await preemptCurrent(origin)
+            if taken.wasAudible { hideCaption() }   // 被撤的内容立刻从字幕撤下
+            await awaitCurrentPipelineFinished()    // 线性化：旧管道退净再起
+            // 合成进度退回续播点：与掀页同一个坑——合成跑在播放前面，不退回去，
+            // 后面那些已合成未出声的页就再也听不到（2026-11-03 实测）。
+            let requeued = await session.resumeSynthesis(from: taken.resumeSeq ?? 0)
+            Log.info("撤页后重新排队=\(requeued)句")
+        }
         await pumpOrSettle()   // 还有内容则接着播；没有则收尾
     }
 
@@ -344,6 +396,9 @@ actor PlaybackQueue {
             startPipelineIfPending()
             return
         }
+        // 队列空了，但还有页在流式写入：不算排空——下一句随时会来，
+        // 这时收尾会让字幕与汽水音量在句间反复横跳。等那一页关闭（`closePage`）再走这里。
+        if await session.hasOpenPage { return }
         // 队列空了：等设备把尾音播完，再收尾。
         await settleIfQuiet()
     }
@@ -387,6 +442,7 @@ actor PlaybackQueue {
     private func preemptCurrent(_ origin: InterruptOrigin) async {
         noteInterrupt(origin)   // 归因挂在**被作废的那条管道**上：它自己的日志回头查自己的代号
         pipelineSeq &+= 1      // 作废在跑管道：其 producer/consumer 靠代号不等立即停止
+        inFlightPage = nil     // 管道已作废：没有「正在合成的那一页」了
         currentTask?.cancel()
         await engine.cancelActiveSynthesis(reason: origin.description)   // 显式作废旧纪元排队合成，不依赖任务取消传播
         player.cancelPendingPlayback()
@@ -481,6 +537,7 @@ actor PlaybackQueue {
                     // 只要确认这一句还在（在播）就合成；不在了（掀掉了）就跳过它、游标照常前移。
                     if await session.nextCursor()?.seq != cursor.seq { continue }
                     claimed = true
+                    inFlightPage = cursor.pageNo
                     // 句号（助理自编、这一句的唯一身份）跟着这次合成递到引擎，远程时是
                     // 誊清员进程——它那边的日志据此认领是哪一句，跨文件串得起来。
                     let stream = await engine.synthesizeStream(
@@ -522,6 +579,7 @@ actor PlaybackQueue {
                 }
                 // 游标前移：合成成功或失败，这一句都过去了——不前移就是死循环。
                 await session.commit(cursor)
+                inFlightPage = nil
                 if claimed {
                     Log.info("TTS 合成完成 [\(job.source)-\(batchID)] seq=\(job.seq) \(elapsed)s")
                 }
@@ -559,7 +617,9 @@ actor PlaybackQueue {
         // 而结算要等收尾信号或空闲宽限 —— 中间屏幕上一直挂着上一句。
         // 这里跟**声音**走：管道排空即撤。
         // 只在**自己还是当前管道**时撤：被顶替的旧管道不能把新管道刚报的那句擦掉。
-        if currentTaskSeq == seq { hideCaption() }
+        // **有页还在流式写入时不撤**（pi 边生成边念）：句间空档是常事，这时撤了、
+        // 下一句来了又摆上来，字幕与汽水音量跟着横跳；等那一页关闭，由收尾去撤。
+        if currentTaskSeq == seq, !(await session.hasOpenPage) { hideCaption() }
         if currentTaskSeq == seq { currentTask = nil }   // 已被新管道顶替则不清
         interruptOriginBySeq.removeValue(forKey: seq)   // 这条管道的归因用完了（它的日志已打过）
         await Task.yield()

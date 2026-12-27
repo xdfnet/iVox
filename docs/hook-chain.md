@@ -5,18 +5,17 @@
 ## 总览
 
 ```
-┌─ Claude Code ─┐   ┌─ pi 扩展 ─┐
-│ MessageDisplay│   │ 每页一次   │
-│（攒成整页一次）│   │ message_end│
-└──────┬────────┘   └─────┬──────┘
-       │  hook.sh          │  TS 扩展调 CLI
-       │                   │
+┌─ Claude Code ─┐   ┌─ pi 扩展 ─────────┐
+│ MessageDisplay│   │ 边生成边念        │
+│（攒成整页一次）│   │ 一条连接 = 一页   │
+└──────┬────────┘   └─────┬────────────┘
+       │  hook.sh          │  TS 扩展直连 socket
+       │  ivox speak       │  {type:stream} + 长度帧
        └────────┬──────────┘
                 │
                 ▼
        ┌─────────────────────┐
-       │  ivox speak -s X -v Y │
-       │   Unix Socket 写入   │
+       │   Unix Socket       │
        └─────────┬───────────┘
                  │
                  ▼
@@ -42,7 +41,7 @@
 | 工具 | 回复完成播报 | 配置位置 |
 |------|-------------|----------|
 | Claude Code | MessageDisplay → `hook.sh`（**只管 Claude 这一端**） | `~/.claude/settings.json` |
-| pi 扩展 | `agent_start`→`agent_end` 一条流跨整次输入；**一条 assistant 消息 = 一页**，`message_end` 时整页一次发出（不逐字转发） | `~/.pi/agent/extensions/ivox.ts` |
+| pi 扩展 | **一条 assistant 消息 = 一页 = 一条连接**：`message_start` 开连接，`message_update` 转发原文增量（`text_delta`，不切句），`message_end` 发 `{end}`（被打断发 `{cancel}` 撤掉这一页） | `~/.pi/agent/extensions/ivox.ts` |
 
 > ⚠️ **不再挂「提交即打断」钩子**：hook 类工具原先的 `UserPromptSubmit → hook.sh interrupt <source>`（发停止帧）已被移除/忽略——**打断权只归 ivox 快捷键**（右⌘ 说话 / Opt+Z 译文插队 / 手动两档：Ctrl+1 掀页 · Ctrl+2 全掀）。在 Claude Code 里提交、后台 agent 轮次、pi 新页均不再打断当前播报，只排队等播全再播。`hook.sh` 也已**移除 interrupt 分支**（手动打断改由命令行 `ivox skip` 承担）。
 
@@ -150,7 +149,7 @@ AST 提取文本后，按固定顺序做 token 清理。顺序不可调换：**U
 - **连续播放管道**：`processNext` 跨所有 job 循环，逐句合成→连续排队，句间不 drain，设备零停顿
 - **队列 = 页的 FIFO**（2026-11-02）：一页 = 一条 assistant 消息，页里装若干句（合成单位）。
   页按**到达顺序**排，谁都不插队；**没有轮次、没有分组、没有墓碑、没有收尾信号**。
-  一次请求（Claude 的一整页 / pi 的一页）= 一页。（容器与游标见
+  一次请求（Claude 的一整页）= 一页；pi 是流式喂页，一条连接 = 一页、句子分批追加到同一页。（容器与游标见
   [playback/queue.md](playback/queue.md)：游标指向当前句但不把它弹出容器。）
 - **收尾 = 队列排空**：等设备把已排队音频播完（声音真停下）→ 收字幕、还汽水音乐音量，
   打「播报结束: 队列已空，字幕收起」。**不需要端报「说完了」**，也没有空闲宽限。

@@ -135,7 +135,7 @@
 > 文本泄漏进播报 [`incident-hook-tts-leak.md`](../archive/incident-hook-tts-leak.md)。
 > 那些记录里 media 与 `↓` 跳段相关的部分都是 v4.0.0 之前的旧形态。
 
-## 入队与打断（身份层的四个动作）
+## 入队与打断（身份层的六个动作）
 
 **入队一页**（`PlaybackQueue.enqueuePage(text:jobs:)`）：清洗与切句在**接入侧**做完
 （`ConnectionHandler` 里 `cleanText` → `splitSentences`，真源只在 Swift 一份），
@@ -147,6 +147,17 @@ session.appendPage(...)       ← 发页号、发句号、落盘
 Log.info("资料室收下：第 N 页 来源=… 字数=… 句=…")
 pumpOrSettle()                ← 收敛点在这里，不在入队处判断
 ```
+
+**流式喂页的三个动作**（pi 边生成边念：一条连接 = 一页，句子分批到）：
+
+- **续收 `appendToPage(pageNo:text:jobs:)`**：`accept` → `session.appendSentences`
+  （页不在 `openPages` 就返回 false——被掀 / 全掀 / 撤过，**这条消息剩下的内容作废**，不另起一页）→ `pumpOrSettle()`。
+- **关页 `closePage(pageNo)`**（`{end}`）：页不再等后续句子，按普通页对待 → `pumpOrSettle()` 收尾。
+- **撤页 `cancelPage(pageNo:trigger:)`**（`{cancel}`，用户中断了正在生成的那条消息）：
+  `session.takePage(pageNo)`（**领走即摘**）→ 这一页有声音在管道 / 设备缓冲里就掐 → 等旧管道退净 →
+  `resumeSynthesis(from:)` 退回续播点 → `pumpOrSettle()`。与掀页同一个形状，只是靶心换成指定的页。
+- **开着页不回收、不算排空**：`retireSpentPages` 跳过 `openPages`；`pumpOrSettle` 在队列空且有开着页时
+  不收尾，管道末端也不撤字幕——句间空档不是「播完了」，否则字幕与汽水音量跟着横跳。
 
 **两档打断**（形象说法与键位见 [paper.md 的两档一节](paper.md)，本文**不重复比喻**
 ——两份各写一遍就会各自漂移，2026-10-20 那次键位全反正是这么来的）：
@@ -261,7 +272,7 @@ pumpOrSettle()                ← 收敛点在这里，不在入队处判断
 8. **不要在句之间重新引入 `await player.drain()`**——句间接力靠 AudioPlayer 连续 `scheduleBuffer` 排队，逐句 drain 会播空设备、重补 prime、重启调度，重新引入逐字卡顿。drain 只允许出现在 `processNext` 末端一次
 9. **页的容器只有 `PlaybackSession` 一处**——不要在别处另建一份「页/句」的记账（早先的「外部 group ↔ 助理摞号」对照表就是这么长出来的，代价是身份两套、掀的时候掀错）
 10. **背压水位（4s/2s）调整只改 `AudioPlayer` 的 `highWaterFrames/lowWaterFrames`**——高水位是内存上限也是合成预取上限（约 48kHz Int16 单声道 ≈ 384KB/4s），低水位须低于高水位以形成滞后区间，避免在阈值边缘反复挂起/放行
-11. **播报只有一个入口**（2026-11-02）：`ivox speak --source X --voice Y -- "<正文>"`，
-    一次请求 = 一页。各端自己拼命令（`hook.sh` 与 pi 扩展各自读 `config.toml` 查音色），
-    **服务端照单念，不猜来源、不猜音色**。曾有的流式连接（长度帧 / `{end}` / `{cancel}` /
-    `chain.hop` 帧序保证）随 pi 改走唯一入口整套删除——没有第二个入口，就没有两套语义
+11. **播报只有两种喂法，同一套页语义**：① 一次性 `ivox speak --source X --voice Y -- "<正文>"`，
+    一次请求 = 一页；② 流式 `{type:stream}` + 长度帧增量 + `{end}` / `{cancel}`，**一条连接 = 一页**（pi 边生成边念）。
+    各端自己拼参数（`hook.sh` 与 pi 扩展各自读 `config.toml` 查音色），**服务端照单念，不猜来源、不猜音色**。
+    流式那套曾随「唯一入口」（2026-11-02）整套删除，2026-12-27 回归——**别为别的需求新开第三种喂法**
